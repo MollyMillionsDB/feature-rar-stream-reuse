@@ -1,12 +1,12 @@
-# Merge exactly these library binds into the existing consumer service.
-# This is not a standalone Compose file. Preserve unrelated binds/config.
+# Replace the original library parent bind. Preserve unrelated binds/config.
+# Both source paths must be guarded for real FUSE readiness.
 services:
   library:
     restart: "no"
     volumes:
       - type: bind
         source: ${STORED_VIEW}
-        target: /library
+        target: /library/uncompressed
         read_only: true
         bind:
           create_host_path: false

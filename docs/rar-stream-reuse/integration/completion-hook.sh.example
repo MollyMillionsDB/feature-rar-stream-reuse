@@ -1,0 +1,19 @@
+#!/bin/sh
+# Install with root-owned config and pinned publisher/wheel on persistent
+# completion-container storage. Replace the existing hook only at cutover.
+set -eu
+HERE="$(dirname "$0")"
+. "$HERE/rar-stream-hook.env"
+export PYTHONPATH="$RAR_STREAM_HOOK_DIR/rarfile-4.5-py3-none-any.whl"
+export PYTHONDONTWRITEBYTECODE=1
+# A separate policy decision is required if the NFS server lacks NOREPLACE.
+case "${SERIALIZED_RENAME:-0}" in
+    0) set -- ;;
+    1) set -- --serialized-rename ;;
+    *) exit 2 ;;
+esac
+exec python3 -s "$RAR_STREAM_HOOK_DIR/publish.py" \
+    --server "$PUBLICATION_ROOT" --stage "$STAGING_ROOT" --lock "$LOCK_FILE" \
+    --data-mount "$DATA_MOUNT" --data-type "$DATA_TYPE" --data-id "$DATA_ID" \
+    "$@" hook --allow "$COMPLETED_ROOT_A" --allow "$COMPLETED_ROOT_B" \
+    >> "$HOOK_LOG" 2>&1

@@ -1,0 +1,40 @@
+# Dedicated service, no connection to the consumer network or Docker socket.
+services:
+  reader:
+    image: ${RAR_STREAM_IMAGE:?build and pin a local reader image}
+    pull_policy: never
+    restart: "no"
+    init: true
+    user: "${RAR_STREAM_UID:?}:${RAR_STREAM_GID:?}"
+    network_mode: none
+    read_only: true
+    cap_add:
+      - SYS_ADMIN
+    devices:
+      - /dev/fuse:/dev/fuse
+    security_opt:
+      - apparmor:unconfined
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 64
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=32m,mode=1777
+    environment:
+      RAR_STREAM_SOURCE: /source/compressed
+      RAR_STREAM_SOURCE_MOUNT: /source
+      RAR_STREAM_SOURCE_FSTYPES: ${RAR_STREAM_SOURCE_FSTYPES:?}
+      RAR_STREAM_SOURCE_ID: ${RAR_STREAM_SOURCE_ID:?}
+      RAR_STREAM_MOUNT: /views/switch-compressed
+    volumes:
+      - type: bind
+        source: ${RAR_STREAM_PUBLICATION:?}
+        target: /source
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RAR_STREAM_VIEWS:?}
+        target: /views
+        bind:
+          propagation: rshared
+          create_host_path: false
