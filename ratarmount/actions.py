@@ -273,6 +273,10 @@ def process_parsed_arguments(args) -> int:
 def create_fuse_mount(args) -> None:
     if is_inside_fuse_context():
         raise RuntimeError("A FUSE mount must not be created from another FUSE mount. Start a new subprocess!")
+    # Recursive archive discovery can start a retained decoder before FUSE daemonizes.
+    # Do not fork with a live decoder or its idle-expiry thread.
+    if args.rar_stream_reuse and not args.foreground:
+        raise RatarmountError("--rar-stream-reuse requires --foreground")
 
     # Convert the comma separated list of key[=value] options into a dictionary for fusepy
     fusekwargs = (

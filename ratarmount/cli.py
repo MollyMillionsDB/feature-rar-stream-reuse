@@ -472,6 +472,11 @@ For further information, see the ReadMe on the project's homepage:
              f'specified. Possible backends: {", ".join(backendNames)}')
 
     advancedGroup.add_argument(
+        '--rar-stream-reuse', action='store_true', default=False,
+        help='Experimental: reuse one forward decoder for compressed RAR members with 64 MiB rolling '
+             'history and 30 s idle expiry. Requires --foreground when mounting; use with immutable archives.')
+
+    advancedGroup.add_argument(
         '--disable-union-mount', action='store_true', default=False,
         help='Mounts all specified archives in equally named subfolders under the mount point.')
 

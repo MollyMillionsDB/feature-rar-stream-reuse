@@ -2,7 +2,7 @@
 
 ## Status and baseline
 
-**Setup complete; Phase 1 pending owner approval.** No implementation, production deployment, or upstream submission.
+**Phase 1 prototype complete; Phase 2 pending owner approval.** Opt-in candidate validated in isolated tests only. No production deployment or upstream submission.
 
 | Component | Reference |
 | --- | --- |
@@ -22,7 +22,17 @@ Prior isolated synthetic reproduction using rarfile 4.5's actual PipeReader seek
 
 **Goal:** make the common sequential/near-sequential workload efficient while retaining correct file semantics, bounded memory, robust failures and existing behavior when disabled. No full extracted-file copy, extra daemon, archive modification, or new decompression algorithm in the first design. True compressed-RAR random access remains inherently dependent on previously decoded state.
 
-**Candidate HLD (not implemented):** share a compressed member's forward decoder across logical readers; maintain independent positions, a bounded recent decoded history, archive/member identity, idle expiration and deterministic shutdown. Start with one active decoder and a configurable conservative memory budget (initial 64 MiB proposal). Reuse forward state, serve already-cached nearby backwards requests, restart on out-of-window backwards requests; report failures rather than silently fabricate content. Defer the exact interface, synchronization, invalidation and scope of supported member types to Phase 1; keep stored RARs and other backends unchanged. Failure of reuse to address the measured access pattern may justify a separately proposed bounded temporary cache, not an automatic fallback to full extraction.
+## Implemented prototype
+
+Enable with `ratarmount --foreground --rar-stream-reuse [other options] ARCHIVE MOUNTPOINT` or core keyword `rarStreamReuse=True` through `open_mount_source`. Omit the option for the upstream reader. The flag is experimental; foreground is mandatory to prevent forking an initialized decoder or timer during recursive discovery. Programmatic callers must not fork a live pool. Stored members, encrypted archives, redirected/symlink entries and file-like archive inputs use the original backend. No new dependencies, daemon, decompression algorithm or extracted-file spool.
+
+- [rar_stream.py](../../core/ratarmountcore/mountsource/formats/rar_stream.py): one process-wide retained decoder and rolling history (maximum **64 MiB**, lazily allocated; **1 MiB** decode chunks; **30 s** idle expiry). These are fixed prototype defaults, with a parameterized pool for tests; tune only after real measurements. The bound covers retained history and one eligible stream, not caller output buffers, kernel cache, decoder-native memory or readers on the original path.
+- [rar.py](../../core/ratarmountcore/mountsource/formats/rar.py): opt-in applies to regular unencrypted `-m1..5` members of path-backed archives. Each source/member owns a unique pool key; each open returns a separate logical cursor, and the decoder starts lazily on the first read. Forward gaps are decoded in bounded chunks (not backend seek, so rarfile's EOF checksum stays enabled); nearby backwards reads use the ring; out-of-window seeks or switching members/sources close and replay. No read is padded with invented data.
+- Archive inputs must be immutable for the mount lifetime. Snapshot every known regular volume's device/inode/size/mtime/ctime at source construction; recheck all on each eligible logical open and at most once per second during reads (also after long reads). A detected mutation/removal invalidates that source until remount; discard its retained state and fail with ESTALE. This is conservative (hardlink/metadata changes can require a remount), not a transactional snapshot or protection from NFS attribute-cache delays.
+- A mutex serializes decoder use and eviction across independent readers. Close on EOF, member switch, read/launch error, cancellation reaching Python, source exit or idle expiry. History may persist after EOF/handle close until expiry. On failed decoder close, do not launch another until cleanup succeeds. Uses rarfile's existing blocking close/wait; cannot forcibly preempt a hung native read/close or guarantee shutdown after SIGKILL. A timer only expires *idle* state, not in-flight I/O.
+- Logical seek follows normal file semantics (negative seeks rejected; beyond EOF allowed, reads return empty). Backwards seeks beyond the history remain expensive; alternating large members can cause replay. This design does not implement indexed RAR decompression. Actual NFS stat overhead, UnRAR subprocess behavior, multiple simultaneous transfer workloads and FUSE integration need verification. Upstream FUSE handle-table lifetime also merits Phase 3 inspection (`release` closes the handle but does not remove its entry).
+
+**End-product acceptance:** byte equality against independent extraction, reliable complete transfers of compressed multipart RAR4/RAR5 without persistent extracted copies, throughput near the normal uncompressed reference (target 8–12 MB/s), bounded resource use without unacceptable impact on concurrent services, safe errors/rollback and no stored/default regression. Unit tests alone are insufficient; upstream submission optional and separately authorized.
 
 ## Phase gates
 
@@ -37,15 +47,43 @@ Each phase requires owner approval before beginning. The next phase is planned f
 
 Preliminary effort: Phase 1 3–5 h, Phase 2 2–4 h, Phase 3 1–3 h plus transfers, Phase 4 3–6 h; contingency for unexpected behavior. These are engineering estimates, not elapsed-time guarantees. Re-estimate at each gate.
 
-## Phase 1 — proposed, pending GO
+## Phase 1 — verified evidence
 
-1. Trace the pinned source open/read/close, RAR member classification and option plumbing. Define cursor and cache ownership, exact memory/decoder bounds, timeout and cleanup policy, and honest unsupported cases.
-2. Establish focused reproducible baseline tests with a deterministic instrumented decoder. Model repeated logical opens and ascending ranges, readahead, short/backward seeks, interleaved cursors and decoder errors. Capture launches and decoded/delivered bytes.
-3. Implement a small opt-in core adapter and minimal necessary configuration wiring; keep baseline behavior unchanged when off. Verify byte correctness, boundaries, resource cleanup and reuse through tests. If the design is unsuitable, stop with evidence and propose a revised approach.
-4. Commit reviewable code, tests and updated design/reference; report actual results and limits. Propose Phase 2 only after Phase 1 reaches its gate.
+Python 3.12.16 on Linux; rarfile 4.5 (original PipeReader with instrumented synthetic process), pytest 8.4.2, mfusepy 3.2.0, ruff 0.14.14, black 26.12.0, mypy 1.19.1. No real UnRAR executable or `/dev/fuse` in runner. Implementation is based on the pinned upstream revision.
 
-Existing test entry points: `core/tests/test_RarMountSource.py`, `core/tests/`, `tests/test_cli.py`, `.github/workflows/tests.yml`. Use a project-local virtual environment and pin tested dependencies; avoid installing into the system interpreter. The precise validated test commands and fixture-generation instructions will be recorded with each implemented component. Full FUSE/UnRAR and CI availability are not yet established; synthetic unit tests do not require a FUSE mount.
+| Synthetic workload | Default | Reuse |
+| --- | ---: | ---: |
+| 8 separate 8 MiB sequential range opens | 8 launches | 1 launch |
+| Bytes decoded / delivered | 288 / 64 MiB (4.5×) | 64 / 64 MiB (1×) |
+| Sample bytes | exact | exact |
+
+Measured 87.5% fewer launches and 77.8% fewer decoder bytes; **not a transfer-speed benchmark**. Test cases cover ring wrap, reads larger than history, cached/backward/forward/random seeks, independent/interleaved and concurrent handles, archive/member switching, actual child-process reaping with synthetic stdout, idle timeout, source exit, cancellation, short reads, CRC mismatch, launch/close failure, changed/missing later volume, unsupported/default paths and CLI option plumbing/foreground guard. One actual upstream stored RAR fixture confirms direct reads and symlink; actual compressed fixture is only classified, not decoded. Recursive folder options propagate to the RAR source.
+
+Reproduce from repository root (project-local venv; no install into system interpreter):
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install pytest==8.4.2 pytest-order==1.3.0 rarfile==4.5 mfusepy==3.2.0 \
+  rapidgzip==0.15.2 indexed_gzip==1.10.3 indexed_zstd==1.7.2 python-xz==0.4.0 \
+  ruff==0.14.14 black==26.12.0 mypy==1.19.1
+
+RATARMOUNT_CHECK_OVERRIDES=1 PYTHONPATH=.:core .venv/bin/python -m pytest -q -s \
+  core/tests/test_RarStreamReuse.py core/tests/test_RarMountSource.py tests/test_rar_stream_cli.py \
+  core/tests/test_ZipMountSource.py core/tests/test_UnionMountSource.py \
+  core/tests/test_SubvolumesMountSource.py core/tests/test_factory.py
+```
+
+**47 passed**, including related upstream regressions, with the optional TAR/BZIP2/etc. backends installed above. The initial wider run without those dependencies failed 10 unrelated tests; the dependency-complete rerun passed. Ruff, Black and mypy passed on the seven changed/new Python files using upstream settings (`tests/.ruff.toml`, `--line-length 120 --skip-string-normalization --target-version=py39`, `tests/.mypy.ini` with `MYPYPATH=core`). Full upstream CI, real compressed RAR and FUSE tests not established. Temporary environment is reproducible and removable.
+
+## Phase 2 — proposed, pending GO
+
+1. Obtain/verify suitable RAR creation and UnRAR binaries in an isolated runner; record versions and source/licensing. If unavailable, identify a reproducible authorized environment; do not use production storage.
+2. Generate deterministic synthetic fixtures spanning RAR4/RAR5, compressed/stored, solid/non-solid, multipart/single-volume. Include members larger than history and a long-prefix/late-offset case. Establish independent reference bytes/hashes.
+3. Exercise real `RarMountSource` reads with feature on/off, range reopen patterns, backward seeks and mixed members; instrument child launches, bytes, durations, process cleanup and memory. Validate missing/corrupt volumes, idle expiry, source mutation and default/stored behavior. Reconcile any defects within this backend scope.
+4. Commit fixture-generation instructions, focused tests and measured findings. Pass only with reference equality and materially reduced actual repeated decode work, bounded retained state and no new regressions; otherwise report blockers and revised plan. FUSE/HTTP and reference-device throughput belong to Phase 3.
+
+Re-estimate: 2–4 engineering hours plus fixture generation and tool acquisition contingency. No owner action expected unless an authorized isolated runner is required.
 
 ## Next action
 
-Await owner approval for Phase 1. Do not modify the source code before approval. See [AGENTS.md](../../AGENTS.md) for phase, documentation and safety rules.
+Await owner approval for Phase 2. Phase 1 exit evidence is recorded above; no Phase 2 testing, deployment or upstream publication authorized. See [AGENTS.md](../../AGENTS.md).

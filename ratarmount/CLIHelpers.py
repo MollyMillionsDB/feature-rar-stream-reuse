@@ -244,6 +244,7 @@ def parsed_args_to_options(args) -> dict[str, Any]:
         'transformRecursiveMountPoint' : args.transform_recursive_mount_point,
         'transform'                    : args.transform,
         'prioritizedBackends'          : args.prioritizedBackends,
+        'rarStreamReuse'               : args.rar_stream_reuse,
         'disableUnionMount'            : args.disable_union_mount,
         'maxCacheDepth'                : args.union_mount_cache_max_depth,
         'maxCacheEntries'              : args.union_mount_cache_max_entries,

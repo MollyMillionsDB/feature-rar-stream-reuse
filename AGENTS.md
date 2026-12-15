@@ -6,7 +6,7 @@ This public fork develops an opt-in compressed RAR reader improvement independen
 
 ## Phase contract
 
-- Only setup/documentation has been authorized at initialization. Each implementation phase requires an explicit owner GO; the plan and acceptance gates are in the project reference.
+- Each implementation phase requires an explicit owner GO; the plan, current authorization and acceptance gates are in the project reference.
 - Within an approved phase, choose the implementation and tests autonomously, run appropriate isolated checks, resolve ordinary obstacles, and commit a reviewable result. Escalate only blockers that require owner action, material scope/constraint changes or an irreversible operation.
 - Close a phase with evidence against its exit gates, actual test outcomes, limitations, and the next proposed phase. Stop before starting that phase. A failed gate does not imply authorization to waive it or broaden scope.
 - Maintain bounded resources, byte correctness, safe cancellation, cleanup, and compatibility. Use generated or upstream-authorized fixtures. No production service access, storage changes or real user archives are required for autonomous development.

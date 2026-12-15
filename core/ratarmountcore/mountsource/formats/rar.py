@@ -1,16 +1,20 @@
 import builtins
 import contextlib
 import datetime
+import errno
+import os
 import posixpath
 import stat
 import sys
 import time
 from collections.abc import Iterable
-from typing import IO, Optional, Union
+from typing import IO, Optional, Union, cast
 
 from ratarmountcore.formats import FileFormatID, replace_format_check
 from ratarmountcore.mountsource import FileInfo, MountSource, create_root_file_info
 from ratarmountcore.utils import get_groupid, get_userid, overrides
+
+from .rar_stream import RAR_STREAM_POOL, RarStreamReader
 
 with contextlib.suppress(ImportError):
     import rarfile
@@ -41,15 +45,53 @@ replace_format_check(FileFormatID.RAR, is_rar_file)
 
 class RarMountSource(MountSource):
     # Basically copy paste of ZipMountSource because the interfaces are very similar.
-    def __init__(self, fileOrPath: Union[str, IO[bytes]], **options) -> None:
+    def __init__(self, fileOrPath: Union[str, os.PathLike, IO[bytes]], **options) -> None:
         if 'rarfile' not in sys.modules:
             raise RuntimeError("Did not find the rarfile module. Try: pip install rarfile")
 
+        reuse = False
+        if options.get('rarStreamReuse', False) and isinstance(fileOrPath, (str, os.PathLike)):
+            fileOrPath = os.path.abspath(fileOrPath)
+            reuse = True
         self.fileObject = rarfile.RarFile(fileOrPath, 'r')
-        RarMountSource._find_password(self.fileObject, options.get("passwords", []))
+        self._reuseOwner: Optional[object] = None
+        self._reuseInvalid = False
+        self._reuseClosed = False
+        self._lastVolumeCheck = 0.0
+        try:
+            RarMountSource._find_password(self.fileObject, options.get("passwords", []))
+            self.files = {RarMountSource._clean_path(info.filename): info for info in self.fileObject.infolist()}
+            self.options = options
+            if reuse and not self.fileObject.needs_password():
+                self._volumes = tuple(os.path.abspath(path) for path in self.fileObject.volumelist())
+                if self._volumes and all(os.path.isfile(path) for path in self._volumes):
+                    self._volumeIdentity = self._volume_identity()
+                    self._reuseOwner = object()
+        except BaseException:
+            self.fileObject.close()
+            raise
 
-        self.files = {RarMountSource._clean_path(info.filename): info for info in self.fileObject.infolist()}
-        self.options = options
+    def _volume_identity(self):
+        # Include every volume, not just the first file. ctime also detects in-place writes
+        # and hardlink changes even if the original mtime is restored.
+        result = []
+        for path in self._volumes:
+            info = os.stat(path)
+            result.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return tuple(result)
+
+    def _check_volumes(self, force=False):
+        if self._reuseClosed:
+            raise OSError(errno.EBADF, "RAR mount source is closed")
+        if not self._reuseInvalid and (force or time.monotonic() - self._lastVolumeCheck >= 1):
+            try:
+                if self._volume_identity() != self._volumeIdentity:
+                    self._reuseInvalid = True
+            except OSError:
+                self._reuseInvalid = True
+            self._lastVolumeCheck = time.monotonic()
+        if self._reuseInvalid:
+            raise OSError(errno.ESTALE, "RAR volumes changed; remount the archive before reading")
 
     @staticmethod
     def _clean_path(path):
@@ -207,8 +249,36 @@ class RarMountSource(MountSource):
         # I do not see any obvious option to rarfile.RarFile to apply the specified buffer size.
         info = fileInfo.userdata[-1][1]
         assert isinstance(info, rarfile.RarInfo)
+        if (
+            self._reuseOwner is not None
+            and info.is_file()
+            and rarfile.RAR_M0 < info.compress_type <= rarfile.RAR_M5
+            and not info.file_redir
+            and not info.needs_password()
+        ):
+            try:
+                self._check_volumes(force=True)
+            except OSError:
+                RAR_STREAM_POOL.discard(self._reuseOwner)
+                raise
+            return cast(
+                IO[bytes],
+                RarStreamReader(
+                    self._reuseOwner,
+                    info.filename,
+                    info.file_size,
+                    lambda: self.fileObject.open(info, 'r'),
+                    self._check_volumes,
+                    RAR_STREAM_POOL,
+                ),
+            )
         return self.fileObject.open(info, 'r')
 
     @overrides(MountSource)
     def __exit__(self, exception_type, exception_value, exception_traceback):
-        self.fileObject.close()
+        self._reuseClosed = True
+        try:
+            if self._reuseOwner is not None:
+                RAR_STREAM_POOL.discard(self._reuseOwner)
+        finally:
+            self.fileObject.close()
