@@ -11,9 +11,12 @@ import json
 import os
 import random
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -463,6 +466,87 @@ def test_real_large_offset(real_tools, real_unrar, tmp_path):
         assert len(rar.RAR_STREAM_POOL._history) <= 64 * MIB
     measure.assert_reaped()
     print(f'large offset: {size // MIB} MiB decoded, one launch, verified beyond 2 GiB', flush=True)
+
+
+@pytest.mark.parametrize('version', [4, 5])
+def test_real_windows_permissions(real_tools, real_unrar, tmp_path, version):
+    creator, _ = real_tools
+    # Generate a compressed archive, then replace only its member header OS/mode
+    # attributes and header CRC to reproduce a Windows-created archive.
+    (tmp_path / 'folder').mkdir()
+    payload = b'Windows attribute regression\n' * 8192
+    (tmp_path / 'folder' / MAIN).write_bytes(payload)
+    archive = tmp_path / 'windows.rar'
+    subprocess.run(
+        [str(creator), 'a', f'-ma{version}', '-m1', '-idq', '-r', '-y', str(archive), 'folder'],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+        stdout=subprocess.PIPE,
+    )
+
+    def vint(value):
+        result = bytearray()
+        while value >= 128:
+            result.append((value & 127) | 128)
+            value >>= 7
+        result.append(value)
+        return result
+
+    content = bytearray(archive.read_bytes())
+    with rarfile.RarFile(archive) as source:
+        assert source.getinfo('folder/' + MAIN).compress_type == rarfile.RAR_M1
+        for info in sorted(source.infolist(), key=lambda entry: entry.header_offset, reverse=True):
+            start = info.header_offset
+            header = content[start : start + info.header_size]
+            mode = 0x10 if info.is_dir() else 0x20
+            if version == 4:
+                header[15] = rarfile.RAR_OS_WIN32
+                struct.pack_into('<I', header, 28, mode)
+                struct.pack_into('<H', header, 0, zlib.crc32(header[2:]) & 0xFFFF)
+            else:
+                # Locate RAR5 variable-length mode and host OS fields. Rewrite
+                # header length and CRC, preserving payload and other metadata.
+                _, bodyStart = rarfile.load_vint(header, 4)
+                _, pos = rarfile.load_vint(header, bodyStart)
+                flags, pos = rarfile.load_vint(header, pos)
+                if flags & rarfile.RAR5_BLOCK_FLAG_EXTRA_DATA:
+                    _, pos = rarfile.load_vint(header, pos)
+                if flags & rarfile.RAR5_BLOCK_FLAG_DATA_AREA:
+                    _, pos = rarfile.load_vint(header, pos)
+                flags, pos = rarfile.load_vint(header, pos)
+                _, modeStart = rarfile.load_vint(header, pos)
+                _, modeEnd = rarfile.load_vint(header, modeStart)
+                pos = modeEnd + 4 * bool(flags & rarfile.RAR5_FILE_FLAG_HAS_MTIME)
+                pos += 4 * bool(flags & rarfile.RAR5_FILE_FLAG_HAS_CRC32)
+                _, hostStart = rarfile.load_vint(header, pos)
+                _, hostEnd = rarfile.load_vint(header, hostStart)
+                body = header[bodyStart:modeStart] + vint(mode) + header[modeEnd:hostStart]
+                body += vint(rarfile.RAR5_OS_WINDOWS) + header[hostEnd:]
+                body = vint(len(body)) + body
+                header = struct.pack('<I', zlib.crc32(body)) + body
+            content[start : start + info.header_size] = header
+    archive.write_bytes(content)
+    assert extract_hash(real_unrar, archive, 'folder/' + MAIN) == hashlib.sha256(payload).hexdigest()
+
+    for enabled in (False, True):
+        with rar.RarMountSource(str(archive), rarStreamReuse=enabled) as source:
+            path = '/folder/' + MAIN
+            info = source.lookup(path)
+            assert info is not None
+            expectedMode = 0o440 if enabled else 0o040
+            assert stat.S_IMODE(info.mode) == expectedMode
+            modes = source.list_mode('/folder')
+            assert isinstance(modes, dict)
+            assert modes[MAIN] == info.mode
+            files = source.list('/folder')
+            assert isinstance(files, dict)
+            assert files[MAIN].mode == info.mode
+            directory = source.lookup('/folder')
+            assert directory is not None
+            assert stat.S_IMODE(directory.mode) == (0o550 if enabled else 0o020)
+            with source.open(info) as reader:
+                assert reader.read() == payload
 
 
 if __name__ == '__main__':

@@ -129,12 +129,22 @@ class RarMountSource(MountSource):
 
         raise rarfile.PasswordRequired("Could not find a matching password!")
 
-    @staticmethod
-    def _get_mode(info: "rarfile.RarInfo") -> int:
-        return info.mode | (stat.S_IFLNK if info.file_redir else (stat.S_IFDIR if info.is_dir() else stat.S_IFREG))
+    def _get_mode(self, info: "rarfile.RarInfo") -> int:
+        mode = info.mode
+        # Windows/DOS RAR headers contain DOS attributes, not POSIX mode bits.
+        # For the opted-in, path-backed reader, synthesize conservative read-only
+        # owner/group access; otherwise e.g. the archive bit (0x20) denies its
+        # owner read access under FUSE default_permissions. Keep Unix metadata,
+        # redirected entries, and the original reader's behavior unchanged.
+        if (
+            self._reuseOwner is not None
+            and not info.file_redir
+            and info.host_os in (rarfile.RAR_OS_WIN32, rarfile.RAR_OS_MSDOS)
+        ):
+            mode = 0o550 if info.is_dir() else 0o440
+        return mode | (stat.S_IFLNK if info.file_redir else (stat.S_IFDIR if info.is_dir() else stat.S_IFREG))
 
-    @staticmethod
-    def _convert_to_file_info(normalizedPath: str, info: "rarfile.RarInfo") -> FileInfo:
+    def _convert_to_file_info(self, normalizedPath: str, info: "rarfile.RarInfo") -> FileInfo:
         if info.date_time:
             dtime = datetime.datetime(*info.date_time)
             dtime = dtime.replace(tzinfo=datetime.timezone.utc)
@@ -146,7 +156,7 @@ class RarMountSource(MountSource):
         return FileInfo(
             size     = info.file_size,
             mtime    = mtime,
-            mode     = RarMountSource._get_mode(info),
+            mode     = self._get_mode(info),
             # file_redir is (type, flags, target) or None. Only tested for type == RAR5_XREDIR_UNIX_SYMLINK.
             linkname = info.file_redir[2] if info.file_redir else "",
             uid      = get_userid(),
@@ -198,7 +208,7 @@ class RarMountSource(MountSource):
 
         # The "filename" member is wrongly named as it returns the full path inside the archive not just the name part.
         return {
-            self._get_name(path, normalizedPath): RarMountSource._get_mode(info)
+            self._get_name(path, normalizedPath): self._get_mode(info)
             for normalizedPath, info in self.files.items()
             if self._get_name(path, normalizedPath)
         }
@@ -210,7 +220,7 @@ class RarMountSource(MountSource):
             return [create_root_file_info(userdata=[None])]
 
         infoList = [
-            RarMountSource._convert_to_file_info(normalizedPath, info)
+            self._convert_to_file_info(normalizedPath, info)
             for normalizedPath, info in self.files.items()
             if normalizedPath.rstrip('/') == path.lstrip('/')
         ]

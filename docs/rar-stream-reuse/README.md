@@ -2,7 +2,7 @@
 
 ## Status and baseline
 
-**Phase 4 integration preparation complete; Phase 5 reference-device validation approved, live preflight pending.** Actual reference-device throughput and service impact remain unverified. No production deployment or upstream submission.
+**Phase 4 integration preparation complete; Phase 5 reference-device validation in progress; local fixture tests pass, NFS trial pending permission-fix retest.** Actual reference-device throughput and service impact remain unverified. No production deployment or upstream submission.
 
 | Component | Reference |
 | --- | --- |
@@ -190,5 +190,9 @@ Reproduce: run updated [validate.sh](validate.sh) with authorized tools as above
 Nested test creates its own tmpfs and mountpoints, no network/production dependencies; no vendor binaries or generated data committed. Cleanup uses only test-owned mounts. For target-system rollout use integration runbook, not this root-only test.
 
 ## Current action — Phase 5, approved
+
+**Reference-device local evidence:** under one-core CPU quota and 512 MiB memory cap, generated 128 MiB RAR4/RAR5 fixtures passed full independent SHA-256 at 63.9/58.4 MB/s. A generated 2,176 MiB RAR4 passed 272 repeated opens and deep/backward probes at 63.5 MB/s; peak cgroup memory 384.6 MiB, soft-limit reclaim events, no hard-limit or OOM events. Global memory PSI full avg10 0%; I/O PSI full avg10 peaked at 33.96%, duration/service impact unverified. These are local results, not network/client benchmarks.
+
+**Reference NFS permission finding:** the guarded FUSE mount started, but kernel `default_permissions` rejected opening a Windows-attribute archive member before payload reads. RAR DOS attributes (e.g. archive bit 0x20) are not POSIX mode bits. For opted-in, eligible path-backed unencrypted sources, normalize Windows/MS-DOS regular member modes to 0440 and directories to 0550, consistently in lookup and listing; preserve Unix metadata, redirections, and disabled/unsupported mode behavior. Source access remains enforced by the service identity and the mount stays read-only. Regression tests generate actual compressed RAR4/RAR5 Windows-attribute fixtures by updating member headers and recalculating their header CRC, compare native extraction SHA-256, modes and full reads for enabled and disabled paths. Both passed, plus 23 focused pre-existing regressions; actual kernel/NFS permission retest still required. No host configuration or archive content changed.
 
 Owner-assisted **reference-device validation**, not production cutover. Confirm storage safety and exact current running configuration; test local generated fixtures first, resource limits and comparable plain/stored workload, then approved disposable NFS/container/application test and reversible real transfer if permitted. Verify one-library discovery, bytes, full throughput near existing 8–12 MB/s reference and competing-service health, safe stop/recovery. No unattended publication, migration or hook replacement. If storage safety is uncertain, defer disk-intensive tests rather than weakening a gate. Sequence: read-only host/storage preflight; isolated local fixture tests and resource baseline; guarded NFS/container/application test; one short client discovery/transfer sample, then a complete installation when the owner has access; cleanup and exit assessment. Short samples are performance evidence only; full integrity and client completion remain required. Estimated 1–3 hours of engineering plus transfers, maintenance window and contingency; re-estimate at checkpoint. Production cutover (Phase 6) and upstream submission remain separate decisions.
