@@ -20,7 +20,12 @@ done
 test -r /dev/fuse && test -w /dev/fuse
 docker info --format 'Docker cgroup driver={{.CgroupDriver}} version={{.CgroupVersion}}'
 docker compose version
-printf 'Reader UID/GID: %s:%s\n' "$(id -u)" "$(id -g)"
+export RAR_STREAM_UID="$(id -u)" RAR_STREAM_GID="${RAR_STREAM_GID:-$(id -g)}"
+if ! [[ "$RAR_STREAM_GID" =~ ^[1-9][0-9]*$ ]] || ! id -G | tr ' ' '\n' | grep -Fx "$RAR_STREAM_GID" >/dev/null; then
+    echo "Reader GID must be one of the caller's groups." >&2
+    exit 2
+fi
+printf 'Reader UID/GID: %s:%s\n' "$RAR_STREAM_UID" "$RAR_STREAM_GID"
 printf 'Checkout: %s\n' "$(git -C "$REPO" rev-parse HEAD)"
 test -z "$(git -C "$REPO" status --porcelain --untracked-files=normal)" || {
     echo 'Require an unmodified committed checkout.' >&2; exit 2;
@@ -31,7 +36,6 @@ echo "Preflight passed; no production changes."
 WORK="$(mktemp -d /tmp/rar-stream-smoke.XXXXXXXX)"
 PROJECT="rar-stream-smoke-$(id -u)-${WORK##*.}"
 PROJECT="${PROJECT,,}"
-export RAR_STREAM_UID="$(id -u)" RAR_STREAM_GID="$(id -g)"
 export RAR_STREAM_PUBLICATION="$WORK/publication" RAR_STREAM_VIEWS="$WORK/views"
 mkdir -p "$RAR_STREAM_PUBLICATION"/{compressed,uncompressed} "$RAR_STREAM_VIEWS/switch-compressed" "$WORK/context"
 MOUNT="$RAR_STREAM_VIEWS/switch-compressed"
@@ -70,7 +74,11 @@ cleanup() {
         exit 1
     fi
     rm -rf --one-file-system -- "$WORK"
-    # The candidate build remains locally available by image ID for review.
+    # Keep a successful candidate for review; discard only our own unique
+    # failed candidate tag, not shared base images/build caches.
+    if (( status != 0 )) && docker image inspect "$RAR_STREAM_IMAGE" >/dev/null 2>&1; then
+        docker image rm "$RAR_STREAM_IMAGE" || echo "Failed image retained: $RAR_STREAM_IMAGE" >&2
+    fi
     echo "Smoke containers and temporary files removed."
     exit "$status"
 }
@@ -83,12 +91,13 @@ python3 "$HERE/fetch-build-assets.py" "$WORK/context"
 docker pull python:3.12-slim-bookworm
 BASE="$(docker image inspect python:3.12-slim-bookworm --format '{{index .RepoDigests 0}}')"
 [[ "$BASE" == *@sha256:* ]]
-docker build --build-arg "BASE_IMAGE=$BASE" -t "$RAR_STREAM_IMAGE" \
+docker build --build-arg "BASE_IMAGE=$BASE" \
+    --build-arg "READER_UID=$RAR_STREAM_UID" --build-arg "READER_GID=$RAR_STREAM_GID" -t "$RAR_STREAM_IMAGE" \
     -f "$WORK/context/docs/rar-stream-reuse/integration/Dockerfile" "$WORK/context"
 docker image inspect "$RAR_STREAM_IMAGE" --format 'Candidate image ID={{.Id}}'
 echo "Base image: $BASE"
-docker run --rm --network none --entrypoint python "$RAR_STREAM_IMAGE" -c \
-    'import rarfile,mfusepy; print("rarfile",rarfile.__version__); print("FUSE Python import PASS")'
+docker run --rm --network none --user "$RAR_STREAM_UID:$RAR_STREAM_GID" --entrypoint python "$RAR_STREAM_IMAGE" -c \
+    'import os,pwd,grp,rarfile,mfusepy; u=pwd.getpwuid(os.getuid()); assert u.pw_gid == os.getgid(); print("Reader account",u.pw_name,grp.getgrgid(os.getgid()).gr_name); print("rarfile",rarfile.__version__); print("FUSE Python import PASS")'
 
 echo "=== Testing the actual completion publisher on local files ==="
 mkdir "$WORK/completed" "$WORK/staging"
@@ -108,7 +117,13 @@ echo "=== Starting guarded local FUSE service ==="
 compose config --quiet
 active=1
 compose up -d
+READER_CID="$(compose ps --all -q reader)"
+test -n "$READER_CID"
 for i in $(seq 1 60); do
+    if [[ "$(docker inspect --format '{{.State.Running}}' "$READER_CID")" != true ]]; then
+        echo "Reader exited before FUSE mount became ready." >&2
+        exit 1
+    fi
     [[ "$(findmnt -rn -M "$MOUNT" -o SOURCE)" != rar-stream-reuse ]] || break
     sleep 1
 done
