@@ -1,0 +1,36 @@
+# Template only. Set the actual unprivileged identity and paths before use.
+[Unit]
+Description=Read-only compressed RAR library
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=archive-reader
+Group=archive-reader
+EnvironmentFile=/etc/rar-stream-reuse.env
+Environment=PATH=/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TMPDIR=/run/rar-stream-reuse
+RuntimeDirectory=rar-stream-reuse
+RuntimeDirectoryMode=0700
+WorkingDirectory=/opt/rar-stream-reuse/checkout
+ExecStart=/opt/rar-stream-reuse/venv/bin/python /opt/rar-stream-reuse/checkout/docs/rar-stream-reuse/integration/mount.py start
+ExecStartPost=/opt/rar-stream-reuse/venv/bin/python /opt/rar-stream-reuse/checkout/docs/rar-stream-reuse/integration/mount.py wait
+ExecStop=/opt/rar-stream-reuse/venv/bin/python /opt/rar-stream-reuse/checkout/docs/rar-stream-reuse/integration/mount.py stop
+TimeoutStartSec=90
+TimeoutStopSec=30
+KillMode=control-group
+# Conservative initial trial bounds, not verified on the reference device.
+CPUQuota=100%
+CPUWeight=50
+Nice=5
+MemoryHigh=384M
+MemoryMax=512M
+TasksMax=64
+IOWeight=50
+# Fail closed on exit; manual inspection and ordered restart.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

@@ -313,6 +313,18 @@ class AutoMountLayer(MountSource):
         if not files:
             return None
 
+        # A scanner may trust readdir d_type and never look up a regular
+        # file. In lazy mode a path-backed RAR is otherwise advertised as
+        # regular until the first lookup, making newly published archives
+        # invisible to os.walk. Resolve eligible RARs at directory listing
+        # time for the opt-in reuse deployment; leave other lazy backends
+        # and the disabled/default mode unchanged.
+        if self.lazyMounting and self.options.get('rarStreamReuse', False) and isinstance(files, dict):
+            for name, info in files.items():
+                mode = info if onlyMode else info.mode
+                if stat.S_ISREG(mode) and name.lower().endswith('.rar'):
+                    self._try_to_mount_file(os.path.join(path, name))
+
         if not isinstance(files, dict):
             files = set(files)
 

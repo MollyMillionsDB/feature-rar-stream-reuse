@@ -35,4 +35,4 @@ exec "$PYTHON" -m pytest -q -s \
     core/tests/test_RarMountSource.py tests/test_rar_stream_cli.py \
     core/tests/test_ZipMountSource.py core/tests/test_UnionMountSource.py \
     core/tests/test_SubvolumesMountSource.py core/tests/test_factory.py \
-    tests/test_rar_stream_handles.py tests/test_rar_stream_http.py
+    tests/test_rar_stream_handles.py tests/test_rar_stream_http.py tests/test_rar_stream_integration.py

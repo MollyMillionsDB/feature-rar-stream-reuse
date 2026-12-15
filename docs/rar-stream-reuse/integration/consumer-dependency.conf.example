@@ -1,0 +1,13 @@
+# Drop-in to existing consumer service. Retain its own existing mount guards.
+# Only install after configuring the dedicated FUSE service and taking backups.
+[Unit]
+BindsTo=rar-stream-reuse.service
+After=rar-stream-reuse.service
+PartOf=rar-stream-reuse.service
+
+[Service]
+EnvironmentFile=/etc/rar-stream-reuse.env
+# ExecCondition runs before *all* existing ExecStartPre entries (including Compose up).
+# Failure skips consumer start; investigate and start explicitly after recovery.
+# A container with a private bind must be recreated after FUSE remount.
+ExecCondition=/opt/rar-stream-reuse/venv/bin/python /opt/rar-stream-reuse/checkout/docs/rar-stream-reuse/integration/mount.py check

@@ -1,0 +1,18 @@
+# Merge exactly these library binds into the existing consumer service.
+# This is not a standalone Compose file. Preserve unrelated binds/config.
+services:
+  library:
+    restart: "no"
+    volumes:
+      - type: bind
+        source: ${STORED_VIEW}
+        target: /library
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${COMPRESSED_VIEW}
+        target: /library/compressed
+        read_only: true
+        bind:
+          create_host_path: false
