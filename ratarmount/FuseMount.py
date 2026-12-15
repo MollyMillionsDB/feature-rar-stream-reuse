@@ -792,17 +792,19 @@ class FuseMount(fuse.Operations):
 
     @overrides(fuse.Operations)
     def release(self, path: str, fh) -> int:
-        if fh not in self.openedFiles:
-            raise fuse.FuseOSError(errno.ESTALE)
+        # Drop ownership when the kernel releases the handle. Keeping a closed object in
+        # openedFiles indefinitely leaks one table entry per open/close cycle.
+        try:
+            _, openedFile = self.openedFiles.pop(fh)
+        except KeyError as exception:
+            raise fuse.FuseOSError(errno.ESTALE) from exception
 
-        openedFile = self._resolve_file_handle(fh)
         if isinstance(openedFile, int):
             os.close(openedFile)
         else:
             openedFile.close()
-            del openedFile
 
-        return fh
+        return 0
 
     @overrides(fuse.Operations)
     def read(self, path: str, size: int, offset: int, fh) -> bytes:

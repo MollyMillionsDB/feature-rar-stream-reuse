@@ -2,7 +2,7 @@
 
 ## Status and baseline
 
-**Phase 2 real RAR validation complete; Phase 3 pending owner approval.** Opt-in candidate validated at the backend in isolated tests only. No production deployment or upstream submission.
+**Phase 3 isolated end-to-end validation complete; Phase 4 preparation pending owner approval.** Actual reference-device throughput and service impact remain unverified. No production deployment or upstream submission.
 
 | Component | Reference |
 | --- | --- |
@@ -30,7 +30,7 @@ Enable with `ratarmount --foreground --rar-stream-reuse [other options] ARCHIVE 
 - [rar.py](../../core/ratarmountcore/mountsource/formats/rar.py): opt-in applies to regular unencrypted `-m1..5` members of path-backed archives. Each source/member owns a unique pool key; each open returns a separate logical cursor, and the decoder starts lazily on the first read. Forward gaps are decoded in bounded chunks (not backend seek, so rarfile's EOF checksum stays enabled); nearby backwards reads use the ring; out-of-window seeks or switching members/sources close and replay. No read is padded with invented data.
 - Archive inputs must be immutable for the mount lifetime. Snapshot every known regular volume's device/inode/size/mtime/ctime at source construction; recheck all on each eligible logical open and at most once per second during reads (also after long reads). A detected mutation/removal invalidates that source until remount; discard its retained state and fail with ESTALE. This is conservative (hardlink/metadata changes can require a remount), not a transactional snapshot or protection from NFS attribute-cache delays.
 - A mutex serializes decoder use and eviction across independent readers. Close on EOF, member switch, read/launch error, cancellation reaching Python, source exit or idle expiry. History may persist after EOF/handle close until expiry. On failed decoder close, do not launch another until cleanup succeeds. Uses rarfile's existing blocking close/wait; cannot forcibly preempt a hung native read/close or guarantee shutdown after SIGKILL. A timer only expires *idle* state, not in-flight I/O.
-- Logical seek follows normal file semantics (negative seeks rejected; beyond EOF allowed, reads return empty). Backwards seeks beyond the history remain expensive; alternating large members can cause replay. This design does not implement indexed RAR decompression. Actual NFS stat overhead, UnRAR subprocess behavior, multiple simultaneous transfer workloads and FUSE integration need verification. Upstream FUSE handle-table lifetime also merits Phase 3 inspection (`release` closes the handle but does not remove its entry).
+- Logical seek follows normal file semantics (negative seeks rejected; beyond EOF allowed, reads return empty). Backwards seeks beyond the history remain expensive; alternating large members can cause replay. This design does not implement indexed RAR decompression. Actual NFS stat overhead and arbitrary concurrent multi-file transfer workloads need reference-environment verification. Phase 3 fixes the demonstrated upstream FUSE handle-table leak: release removes the entry before closing its associated reader or descriptor and rejects repeated release with ESTALE. This fix applies with or without the opt-in flag; unrelated mount behavior is preserved.
 
 **End-product acceptance:** byte equality against independent extraction, reliable complete transfers of compressed multipart RAR4/RAR5 without persistent extracted copies, throughput near the normal uncompressed reference (target 8–12 MB/s), bounded resource use without unacceptable impact on concurrent services, safe errors/rollback and no stored/default regression. Unit tests alone are insufficient; upstream submission optional and separately authorized.
 
@@ -116,14 +116,64 @@ Measured workload: twelve separate increasing 8 MiB opens on a 96 MiB member ins
 
 All range-stream SHA-256 values match independent extraction: `b7117adeefce153a7cb172b261918f083567792cc75b899ee58b7478cda2c037`. Actual pipe output falls 84.6%, decoder launches fall 91.7%, native CPU falls approximately 83–84%. The measured wall-time improvement is 4.5× (RAR4) and 2.7× (RAR5). Python memory grows as expected from the bounded ring; no extracted-file spool. These are local backend measurements, not FUSE, NFS, HTTP or reference-device transfer-speed evidence. Full upstream CI and real FUSE remain unverified; this runner has no /dev/fuse. Native reads/cleanup can still block; CRC validation occurs on reaching the member end, not pre-validation of every partial read.
 
-## Phase 3 — proposed, pending GO
+## Phase 3 — isolated end-to-end validation
 
-1. Establish an authorized disposable FUSE-capable environment; verify actual mount/read lifecycle. If unavailable, investigate supported runner options; test the HTTP/backend path separately and report FUSE as an unpassed gate, not a simulated success.
-2. Generate realistic complete-file range-request workloads: sequential opens, small backward/forward seeks, concurrent/interleaved requests and a simultaneous representative background workload. Compare default/reuse and plain-file reference, full-transfer hashes, throughput, replay, CPU/RSS and cleanup; retain reproducible results. Inspect and, if demonstrated, narrowly fix the FUSE handle-table lifetime defect.
-3. Produce an isolated reproducible test/install package and report actual acceptance results. No production service access, storage changes, upstream submission or reference-device deployment. If the throughput/resource gate cannot be established locally, define the owner-assisted reference-device checkpoint without claiming it passed.
+[HTTP harness](../../tests/test_rar_stream_http.py) serves generated RAR4/RAR5 fixtures over actual loopback HTTP 206 responses (8 MiB sequential range opens, 256 KiB callback reads), and compares SHA-256 of every complete 96 MiB transfer with the independent reference. One client and two overlapping clients in lockstep; separate early/late, overlapping and backward seek probes. Baseline uses original reader; plain reference uses normal file reads; candidate uses retained decoder. Callback mode calls the actual `FuseMount` open/read/release methods serially, matching its single-threaded kernel callback model, **without** kernel filesystem caching. Kernel mode uses the real CLI and Linux FUSE, then reads the mounted file with open/pread/close per HTTP request. All listeners bind loopback only.
 
-Estimate 1–3 engineering hours plus transfers and runner contingency. Reference-device validation remains separate, with explicit approval.
+Demonstrated unrelated handle-table leak: four real open/read/release cycles retained four closed table entries before the fix. [Handle tests](../../tests/test_rar_stream_handles.py) verify 1,000 cycles, stale/double-release error and actual OS descriptor close. [FuseMount.py](../../ratarmount/FuseMount.py) now removes each released handle, closes it, and returns success (0). The HTTP disconnect test verifies release on aborted transfer, subsequent correct read and native cleanup. No additional decoder implementation changes.
+
+**Native callback/HTTP evidence:** 70 tests passed / 4 kernel cases skipped in the aggregate host regression run (64 prior + 4 HTTP + 2 handle); final focused run 7 passed / 4 skipped, including added abort test; **71 distinct non-kernel tests passed**. Focused Ruff, Black, mypy and shell syntax checks passed. The kernel tests are explicitly separate, not included in that count.
+
+Final measurements with native decoder, callbacks, real loopback clients and competing VM work on the host. Child CPU counts user+system; Python process peak is Linux VmHWM (not inherited pre-exec getrusage high-water). Full independent SHA-256 equal in every case; raw output byte amplification measured at the rarfile pipe.
+
+| Workload | Plain MiB/s | Original → reuse MiB/s | Native child CPU s | Python peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| RAR4, one client | 414.11 | 11.22 → 50.05 | 8.157 → 1.369 | 64.5 → 126.2 |
+| RAR5, one client | 526.83 | 15.03 → 60.21 | 9.089 → 1.316 | 61.1 → 125.4 |
+| RAR4, two clients | 341.14 | 7.19 → 56.65 | 24.015 → 2.126 | 88.0 → 147.2 |
+| RAR5, two clients | 188.51 | 10.60 → 70.64 | 23.204 → 1.775 | 81.9 → 145.5 |
+
+One client: 12 → 1 child launches, 624 → 96 MiB pipe output (96 MiB delivered). Two clients: 24 → 1 launches, 1248 → 96 MiB pipe output (192 MiB delivered, ~92.3% less output and ~91–92% less child CPU). Native timing differs from an earlier lighter-load run (single candidate 65.05/125.52 MiB/s; concurrent candidate 120.44/212.72 MiB/s). Do not interpret these as device benchmarks.
+
+Under the final run's uncontrolled competing software-VM load, periodic background probe p95 completion lateness was 35.47/5.09 ms for plain RAR4/RAR5 reference, 4.57/9.50 ms for original, and 76.98/206.13 ms for reuse; earlier lighter-load runs had reuse p95 4.84/2.60 ms. The candidate uses substantially less total decode CPU, but shorter, more intensive bursts and variable host contention can raise instantaneous latency; no assertion of negligible background impact. A controlled target-device service/load measurement remains required.
+
+Peak retained history stays 64 MiB; native processes reaped and no temporary decoder files or extracted-file spool remain. The concurrent workload has a periodic 1 MiB SHA-256 task (20 ms interval) to sample completion lateness, not a Minecraft/TPS test. Aggregate delivery counts both independent streams; values are not per-client rates. The same-member lockstep pattern favors reuse; distant/interleaved members, initial metadata reads, and out-of-window backwards seeks still replay. Unrestricted loopback plain-file throughput is much higher than compressed throughput; 8–12 MB/s target on the reference network is not established by local speed. CPU/RSS and lateness cannot prove service-level performance on other hardware.
+
+**Kernel FUSE evidence:** The native runner lacks /dev/fuse, host mount capabilities and a verifiable Actions runner. Booted a disposable QEMU 10.0.13 TCG (software emulation) guest using Debian Linux 6.12.117+deb13-amd64, 2 virtual CPUs, ~2.5–3 GiB RAM, libfuse3 3.17.2, copied Python 3.12.16/rarfile 4.5/mfusepy 3.2.0 stack, UnRAR 7.00. Guest network absent except loopback; readonly 9p share contained only generated fixtures/tools/code, copied fixture data into guest tmpfs. No host FUSE permissions or production changes required. Ran the same kernel harness functions with the already verified generated 96 MiB fixtures. Each case delivers two independent complete copies (192 MiB total) and then verifies seek probes and successful unmount/foreground process exit.
+
+| Actual guest FUSE / HTTP case | Original elapsed / aggregate MiB/s | Reuse elapsed / aggregate MiB/s |
+| --- | ---: | ---: |
+| RAR4 solid multipart m1 | 117.010 s / 1.64 | 12.391 s / 15.49 |
+| RAR5 solid multipart m5 | 76.147 s / 2.52 | 9.974 s / 19.25 |
+
+Exact independent SHA-256 per delivered stream: `b7117adeefce153a7cb172b261918f083567792cc75b899ee58b7478cda2c037`. All four actual FUSE cases passed full transfer, seek probes and orderly unmount. RAR5 original and reuse ran in the same guest; the final guest powered down with explicit exit status 0. Different VM runs and host contention mean the RAR4 timing ratio is illustrative, not a controlled speedup or a target-device prediction. The initial guest's second mount exceeded the original 30 s harness startup wait and raced cleanup; increased the startup bound to 120 s, check kernel mountinfo without stat on possibly disconnected FUSE paths, and terminate/clean up only the test-owned mount on failure. Subsequent optimized mounts succeeded using local-in-guest runtime. No decoder algorithm change or production configuration change.
+
+### Reproduction / test package
+
+Use a disposable FUSE-capable Linux host/VM (Python 3.12.16 used here, libfuse3/fusermount3; no production mount). Clone this branch; install Phase 1's pinned dependencies in the checkout venv, supply authorized RAR and UnRAR binaries as in Phase 2, then use [validate.sh](validate.sh):
+
+```sh
+git clone --branch feature/rar-stream-reuse https://github.com/MollyMillionsDB/feature-rar-stream-reuse.git
+cd feature-rar-stream-reuse
+python3 -m venv .venv
+.venv/bin/python -m pip install pytest==8.4.2 pytest-order==1.3.0 rarfile==4.5 mfusepy==3.2.0 \
+  rapidgzip==0.15.2 indexed_gzip==1.10.3 indexed_zstd==1.7.2 python-xz==0.4.0
+export RAR_STREAM_REAL_RAR=/absolute/path/to/rar-6.24/rar
+export RAR_STREAM_REAL_UNRAR=/absolute/path/to/unrar-7.00/unrar
+bash docs/rar-stream-reuse/validate.sh           # real decoder + HTTP callbacks; kernel cases skip
+bash docs/rar-stream-reuse/validate.sh --fuse    # also require real kernel FUSE
+```
+
+The script uses source checkout modules (`PYTHONPATH`), not a globally installed or packaged replacement. It fails on missing tool paths or unavailable requested FUSE. Mount tests create empty temporary mountpoints; mount foreground, access through local HTTP only, unmount and check exit. Provide several GiB of disposable free space; generated fixtures and reference files are test-only, not production extraction. Remove temporary directories/venv when no longer needed. No vendor tools or generated binary fixtures committed. If an explicit FUSE case fails, retain logs and address it; do not label a skipped or failed mount as passing. Full upstream CI unavailable/unverified.
+
+## Phase 4 — proposed, pending GO
+
+1. Reconcile integration constraints in private operational documentation and map compressed-vs-stored routing with immutable source hardlinks. Design one user-visible library where feasible; avoid duplicate scans, startup races, partial downloads, and disturbing existing media mounts. Define classification failure behavior and reconciling existing content before deployment.
+2. Design a minimal reproducible installation and service configuration, with pinned versions, mount readiness, bounded resource expectations, observability and deterministic rollback. Review handling of concurrent transfers and large/mixed archives, identify open issues that would block deployment, and assess upstreamable patch separation (no upstream changes or publication).
+3. Specify a reference-device acceptance checkpoint using owner-authorized, disposable test data first. Confirm actual application range pattern, complete metadata/installation and correct bytes, sustain 8–12 MB/s or comparable uncompressed reference on the target network, and observe CPU, memory, I/O and competing service behavior. No reference-device execution or production changes until separately approved and storage safety confirmed.
+
+Estimate 3–6 engineering hours plus reference-device tests and contingency. Deployment and upstream submission separate approval gates.
 
 ## Next action
 
-Await owner approval for Phase 3. Phase 2 exit evidence meets the backend gate; do not begin FUSE/HTTP work, deploy or publish upstream until separately authorized. See [AGENTS.md](../../AGENTS.md).
+Await Phase 4 GO. The isolated Phase 3 results support proceeding to preparation, not deployment; actual application, NFS, network and competing-service measurements must pass at the separate reference-device checkpoint. See [AGENTS.md](../../AGENTS.md).
