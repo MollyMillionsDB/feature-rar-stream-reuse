@@ -107,6 +107,13 @@ class AuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.bind_path(c, "/application/a.db")
 
+    def test_repeated_systemd_directives(self):
+        with patch.object(audit, "run", return_value=(
+            "ExecStartPre=guard\nExecStartPre=compose\nRestart=always\nEnvironment=secret\n"
+        )):
+            self.assertEqual(audit.unit_report("fixture.service"),
+                             {"ExecStartPre": ["guard", "compose"], "Restart": "always"})
+
     def test_log_categorization(self):
         from subprocess import CompletedProcess
         logs = "WARNING Error identifying file abc: No content found in NCA containers.\n"
