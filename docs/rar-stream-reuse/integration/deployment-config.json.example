@@ -4,6 +4,7 @@
   "host_downloads": "/mnt/data/downloads",
   "container_downloads": "/downloads",
   "publication_relative": "library/server",
+  "excluded_legacy_names": [],
   "completion_roots": ["library/games", "library/updates"],
   "view_parent": "/mnt/archive-reader",
   "stored_mount": "/mnt/stored-archives",

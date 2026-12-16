@@ -243,6 +243,20 @@ class Installation:
             for p in config["completion_roots"]
         ]
         need(len(set(self.sources)) == 2, "expected two distinct completion roots")
+        self.excluded = config.get("excluded_legacy_names", [])
+        need(
+            isinstance(self.excluded, list)
+            and all(
+                isinstance(name, str)
+                and name
+                and name not in (".", "..", "uncompressed", "compressed")
+                and "/" not in name
+                and "\x00" not in name
+                for name in self.excluded
+            )
+            and len(set(self.excluded)) == len(self.excluded),
+            "exclusions must be unique exact legacy directory names, not reserved names",
+        )
         self.views = safe_path(config["view_parent"])
         self.view = self.views / "switch-compressed"
         self.stored_mount = safe_path(config["stored_mount"])
@@ -436,6 +450,8 @@ class Installation:
         ]
         for source in self.sources:
             args += ["--source", source]
+        for name in self.excluded:
+            args += ["--exclude-legacy", name]
         args += [action]
         if manifest:
             args += ["/manifest.json"]
@@ -792,6 +808,8 @@ ExecStartPre=/usr/bin/docker compose -f {self.compose} up -d --force-recreate
                 )
             ),
         )
+        for name in value["excluded"]:
+            print("excluded (retained in place):", name)
         for row in value["rows"]:
             print(
                 row["kind"],

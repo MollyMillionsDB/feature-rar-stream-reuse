@@ -98,3 +98,44 @@ def test_rollback_refuses_new_publications(environment):
     (server / "uncompressed" / "late").mkdir()
     with pytest.raises(p.HoldError, match="new/unreviewed"):
         r.rollback(manifest, server, stage, sources, False)
+
+
+def test_explicit_legacy_exclusions_preserved(tmp_path):
+    server, stage, games, updates = [tmp_path / name for name in ("server", "stage", "games", "updates")]
+    for path in (server, stage, games, updates):
+        path.mkdir()
+    for part in p.RESERVED:
+        (server / part).mkdir()
+    collection = server / "partial collection"
+    collection.mkdir()
+    incomplete = collection / "payload.bin.part"
+    incomplete.write_bytes(b"partial")
+    ready = server / "ready"
+    ready.mkdir()
+    (ready / "payload.bin").write_bytes(b"complete")
+    sources = [games, updates]
+    original = r.plan(server, stage, sources)
+    assert any(row["route"] == "hold" for row in original["rows"])
+    manifest = r.plan(server, stage, sources, [collection.name])
+    assert manifest["excluded"] == [collection.name]
+    assert [row["name"] for row in manifest["rows"]] == ["ready"]
+    # Changes inside the excluded group cannot invalidate the in-scope plan.
+    incomplete.write_bytes(b"still partial")
+    untouched = p.snapshot(collection)
+    verified = r.verify(manifest, server, stage, sources)
+    r.apply(verified, server, stage, sources, False)
+    assert p.snapshot(collection) == untouched
+    r.rollback(verified, server, stage, sources, False)
+    assert p.snapshot(collection) == untouched
+    r.apply(verified, server, stage, sources, False)
+    r.finalize(verified, server, stage, sources)
+    assert p.snapshot(collection) == untouched
+    assert (server / "uncompressed" / "ready" / "payload.bin").read_bytes() == b"complete"
+
+
+@pytest.mark.parametrize("names", [["../outside"], ["compressed"], ["duplicate", "duplicate"], ["missing"]])
+def test_exclusion_rejects_bad_names(tmp_path, names):
+    server = tmp_path / "server"
+    server.mkdir()
+    with pytest.raises((p.HoldError, OSError, RuntimeError)):
+        r.plan(server, tmp_path / "stage", [], names)

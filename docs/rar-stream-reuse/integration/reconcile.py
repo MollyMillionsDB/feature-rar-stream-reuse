@@ -34,7 +34,23 @@ from route import HoldError, classify
 SIDECARS = {".nfo", ".sfv", ".txt", ".diz", ".jpg", ".jpeg", ".png", ".bmp"}
 
 
-def plan(server, stage, sources):
+def normalize_exclusions(excluded):
+    if not isinstance(excluded, (list, tuple)) or not all(
+        isinstance(name, str) for name in excluded
+    ):
+        raise HoldError("exclusions must be exact release names")
+    names = [safe_name(name) for name in excluded]
+    if len(set(names)) != len(names) or RESERVED.intersection(names):
+        raise HoldError("duplicate or reserved exclusion")
+    return sorted(names)
+
+
+def plan(server, stage, sources, excluded=()):
+    excluded = normalize_exclusions(excluded)
+    for name in excluded:
+        # Keep the whole named legacy directory in place; do not inspect or
+        # fingerprint its contents. It is not part of either published view.
+        require_dir(server / name)
     roots = layout(server, stage, allow_missing=True)
     for root in roots.values():
         if present(root) and any(root.iterdir()):
@@ -53,7 +69,7 @@ def plan(server, stage, sources):
             raise HoldError("completion root and publication must be disjoint")
     rows = []
     for item in sorted(server.iterdir()):
-        if item.name in RESERVED:
+        if item.name in RESERVED or item.name in excluded:
             continue
         old = snapshot(item)
         row = {"name": safe_name(item.name), "old": old, "kind": "existing"}
@@ -87,13 +103,14 @@ def plan(server, stage, sources):
         "server": str(server),
         "sources": [str(p) for p in sources],
         "rows": rows,
+        "excluded": excluded,
         "verified": False,
     }
 
 
 def unchanged(value, server, stage, sources):
     base = dict(value, verified=False)
-    if base != plan(server, stage, sources):
+    if base != plan(server, stage, sources, value.get("excluded", [])):
         raise HoldError("manifest or input identity changed; review a fresh plan")
     if any(row["route"] not in ROUTES for row in value["rows"]):
         raise HoldError("unresolved holds in manifest")
@@ -180,7 +197,12 @@ def check_manifest(value, server, sources):
     ) or not value.get("verified"):
         raise HoldError("expected verified manifest for this exact configuration")
     names = [safe_name(row["name"]) for row in value["rows"]]
-    if len(set(names)) != len(names) or RESERVED.intersection(names):
+    excluded = normalize_exclusions(value.get("excluded", []))
+    if (
+        len(set(names)) != len(names)
+        or RESERVED.intersection(names)
+        or set(excluded).intersection(names)
+    ):
         raise HoldError("duplicate or reserved release")
     for row in value["rows"]:
         if row["route"] not in ROUTES or row["kind"] not in ("existing", "recover"):
@@ -305,6 +327,7 @@ def main():
     parser.add_argument("--server", required=True, type=Path)
     parser.add_argument("--stage", required=True, type=Path)
     parser.add_argument("--source", required=True, action="append", type=Path)
+    parser.add_argument("--exclude-legacy", action="append", default=[])
     parser.add_argument("--lock", required=True, type=Path)
     parser.add_argument("--data-mount", required=True, type=Path)
     parser.add_argument("--data-type", required=True)
@@ -321,10 +344,12 @@ def main():
         for path in [args.server, *args.source]:
             check_source(path, args.data_mount, [args.data_type], args.data_id)
         if args.command == "plan":
-            value = plan(args.server, args.stage, args.source)
+            value = plan(args.server, args.stage, args.source, args.exclude_legacy)
             print(json.dumps(value, indent=2))
             return 2 if any(r["route"] == "hold" for r in value["rows"]) else 0
         value = json.loads(args.manifest.read_text())
+        if value.get("excluded", []) != normalize_exclusions(args.exclude_legacy):
+            raise HoldError("manifest exclusions differ from configured exclusions")
         if args.command == "verify":
             print(
                 json.dumps(
