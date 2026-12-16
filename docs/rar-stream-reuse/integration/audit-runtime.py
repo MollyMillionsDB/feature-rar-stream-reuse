@@ -226,8 +226,20 @@ def unit_report(name):
     fields = run("systemctl", "show", "--no-pager", name,
                  *[f"--property={p}" for p in UNIT_PROPERTIES])
     # Output only the selected service properties; not Environment.
-    props = dict(line.split("=", 1) for line in fields.splitlines() if "=" in line)
-    return {k: v for k, v in props.items() if k in UNIT_PROPERTIES and v}
+    props = {}
+    for line in fields.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key not in UNIT_PROPERTIES or not value:
+            continue
+        if key not in props:
+            props[key] = value
+        elif isinstance(props[key], list):
+            props[key].append(value)
+        else:
+            props[key] = [props[key], value]
+    return props
 
 
 def container_report(name):
@@ -248,7 +260,7 @@ def container_report(name):
         "binds": [{k: m.get(k) for k in ("Type", "Source", "Destination", "RW", "Propagation")}
                   for m in binds],
         "namespace_mounts": [m for m in namespace
-                             if any(m["target"] == b["Destination"] for b in binds)],
+                             if any(within(m["target"], b["Destination"]) for b in binds)],
     })
     return c
 
