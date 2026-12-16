@@ -308,6 +308,9 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     hook = sub.add_parser("hook")
     hook.add_argument("--allow", required=True, action="append", type=Path)
+    hook.add_argument(
+        "--completion-rpc", help="verify exact torrent file selection and completion"
+    )
     sub.add_parser("plan")
     for command in ("migrate", "rollback"):
         sub.add_parser(command).add_argument("manifest", type=Path)
@@ -346,6 +349,13 @@ def main():
                     raise HoldError("publication/source outside expected filesystem")
             if args.command == "hook":
                 roots = layout(args.server, args.stage)
+                if args.completion_rpc:
+                    from completion import confirm
+
+                    before = snapshot(source)
+                    confirm(source, before, args.completion_rpc)
+                    if snapshot(source) != before:
+                        raise HoldError("source changed during completion verification")
                 print(
                     json.dumps(
                         publish(source, roots, args.stage, args.serialized_rename)

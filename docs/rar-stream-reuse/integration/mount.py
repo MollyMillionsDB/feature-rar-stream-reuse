@@ -13,7 +13,6 @@ from pathlib import Path
 from route import RECURSIVE_EXTENSIONS
 
 FSNAME = "rar-stream-reuse"
-REPO = Path(__file__).resolve().parents[3]
 
 
 def unescape(value):
@@ -103,7 +102,8 @@ def start(source, mountpoint, source_root, types, source_id):
     version = subprocess.run(["unrar"], capture_output=True, timeout=5, check=False).stdout
     if not re.search(rb"\bUNRAR 7\.00\b", version):
         raise RuntimeError("expected UnRAR 7.00; verify another version before changing this gate")
-    os.environ["PYTHONPATH"] = os.pathsep.join((str(REPO), str(REPO / "core")))
+    repo = Path(__file__).resolve().parents[3]
+    os.environ["PYTHONPATH"] = os.pathsep.join((str(repo), str(repo / "core")))
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.execv(
         sys.executable,

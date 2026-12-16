@@ -120,6 +120,8 @@ def classify(path):
         files = {f: identity(f) for f in walk_release(path)}
         if not files:
             raise HoldError("empty release")
+        if any(f.suffix.lower() == ".part" for f in files):
+            raise HoldError("partial download marker")
         if any(NUMERIC_VOLUME.search(f.name) for f in files):
             raise HoldError("numeric split archives are not supported by this classifier")
         candidates = {f for f in files if is_rar_volume(f)}

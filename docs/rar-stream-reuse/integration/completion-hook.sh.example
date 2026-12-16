@@ -15,5 +15,5 @@ esac
 exec python3 -s "$RAR_STREAM_HOOK_DIR/publish.py" \
     --server "$PUBLICATION_ROOT" --stage "$STAGING_ROOT" --lock "$LOCK_FILE" \
     --data-mount "$DATA_MOUNT" --data-type "$DATA_TYPE" --data-id "$DATA_ID" \
-    "$@" hook --allow "$COMPLETED_ROOT_A" --allow "$COMPLETED_ROOT_B" \
+    "$@" hook --completion-rpc "$COMPLETION_RPC" --allow "$COMPLETED_ROOT_A" --allow "$COMPLETED_ROOT_B" \
     >> "$HOOK_LOG" 2>&1

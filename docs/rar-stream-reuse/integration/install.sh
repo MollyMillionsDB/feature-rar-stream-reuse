@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
-# Phase 6 staging only. No production service/configuration or storage changes.
+# Phase 6 isolated smoke and guarded deployment entry point.
 # Run from a clean checkout, as the intended non-root reader UID.
 set -Eeuo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(git -C "$HERE" rev-parse --show-toplevel)"
 MODE="${1:---check}"
+case "$MODE" in
+    --prepare)
+        [[ $# == 2 ]] || { echo "Usage: $0 --prepare CONFIG.json"; exit 2; }
+        exec python3 "$HERE/cutover.py" --config "$2" prepare
+        ;;
+    --verify|--apply|--rollback|--accept)
+        [[ $# == 2 ]] || { echo "Usage: $0 $MODE DEPLOYMENT_DIR"; exit 2; }
+        exec python3 "$2/cutover.py" --deployment "$2" "${MODE#--}"
+        ;;
+esac
+REPO="$(git -C "$HERE" rev-parse --show-toplevel)"
 if [[ $# -gt 1 || ( "$MODE" != --check && "$MODE" != --smoke ) ]]; then
-    echo "Usage: $0 --check | --smoke (production apply not yet authorized)"
+    echo "Usage: $0 --check | --smoke | --prepare CONFIG | --verify/--apply/--rollback/--accept DEPLOYMENT_DIR"
     exit 2
 fi
 if [[ "$(id -u)" == 0 || "$(uname -m)" != x86_64 ]]; then
