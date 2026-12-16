@@ -10,14 +10,14 @@ case "$MODE" in
         [[ $# == 2 ]] || { echo "Usage: $0 --prepare CONFIG.json"; exit 2; }
         exec python3 "$HERE/cutover.py" --config "$2" prepare
         ;;
-    --verify|--apply|--rollback|--accept)
+    --verify|--apply|--retry|--rollback|--accept)
         [[ $# == 2 ]] || { echo "Usage: $0 $MODE DEPLOYMENT_DIR"; exit 2; }
         exec python3 "$2/cutover.py" --deployment "$2" "${MODE#--}"
         ;;
 esac
 REPO="$(git -C "$HERE" rev-parse --show-toplevel)"
 if [[ $# -gt 1 || ( "$MODE" != --check && "$MODE" != --smoke ) ]]; then
-    echo "Usage: $0 --check | --smoke | --prepare CONFIG | --verify/--apply/--rollback/--accept DEPLOYMENT_DIR"
+    echo "Usage: $0 --check | --smoke | --prepare CONFIG | --verify/--apply/--retry/--rollback/--accept DEPLOYMENT_DIR"
     exit 2
 fi
 if [[ "$(id -u)" == 0 || "$(uname -m)" != x86_64 ]]; then

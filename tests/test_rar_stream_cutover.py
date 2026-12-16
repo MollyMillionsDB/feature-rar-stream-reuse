@@ -164,3 +164,101 @@ def test_plain_sfv(tmp_path):
     (tmp_path / "plain.bin").write_bytes(b"changed")
     with pytest.raises(HoldError, match="checksum mismatch"):
         verify_plain_payloads(tmp_path, {"plain.bin", "checksums.sfv"}, set())
+
+
+def test_interrupt_before_backup_invokes_rollback(tmp_path):
+    obj = Mock()
+    obj.compose = tmp_path / "compose"
+    obj.hook = tmp_path / "hook"
+    obj.manifest = tmp_path / "manifest"
+    obj.state = tmp_path / "state.json"
+    for path in (obj.compose, obj.hook, obj.manifest):
+        path.write_text("test")
+    c.write_json(
+        obj.state,
+        {"compose_hash": c.sha(obj.compose), "hook_hash": c.sha(obj.hook), "manifest_hash": c.sha(obj.manifest)},
+    )
+    obj.reconcile.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        c.Installation.apply(obj)
+    obj.backup.assert_not_called()
+    obj.rollback.assert_called_once()
+
+
+def test_retry_refuses_mutated_state(tmp_path):
+    obj = Mock()
+    obj.d = tmp_path
+    obj.state = tmp_path / "state.json"
+    c.write_json(obj.state, {"phase": "rolled-back", "migration_started": True})
+    with pytest.raises(c.Held, match="production changes"):
+        c.Installation.retry(obj)
+    obj.apply.assert_not_called()
+
+
+def test_retry_reuses_verified_manifest(tmp_path):
+    obj = Mock()
+    obj.d = tmp_path
+    obj.state = tmp_path / "state.json"
+    obj.compose = tmp_path / "compose"
+    obj.hook = tmp_path / "hook"
+    obj.manifest = tmp_path / "manifest"
+    for path in (obj.compose, obj.hook, obj.manifest):
+        path.write_text("test")
+    c.write_json(
+        obj.state,
+        {
+            "phase": "rolled-back",
+            "compose_hash": c.sha(obj.compose),
+            "hook_hash": c.sha(obj.hook),
+            "manifest_hash": c.sha(obj.manifest),
+        },
+    )
+    with patch.object(c, "output", return_value=""):
+        c.Installation.retry(obj)
+    obj.save_state.assert_called_once_with(phase="verified")
+    obj.apply.assert_called_once()
+
+
+def test_cleanup_recorded_job_only(tmp_path):
+    obj = Mock()
+    obj.state = tmp_path / "state.json"
+    job = "rar-stream-installer-" + "0" * 32
+    c.write_json(obj.state, {"active_job": job})
+    with patch.object(c, "output", side_effect=[job, "", ""]) as lookup, patch.object(c, "command") as command:
+        c.Installation.cleanup_job(obj)
+    command.assert_called_once_with("docker", "stop", "--timeout", "15", job, check=False)
+    assert all(f"name=^/{job}$" in call.args for call in lookup.call_args_list)
+    obj.save_state.assert_called_once_with(active_job=None)
+
+
+def test_cleanup_job_failure_retains_state(tmp_path):
+    obj = Mock()
+    obj.state = tmp_path / "state.json"
+    job = "rar-stream-installer-" + "0" * 32
+    c.write_json(obj.state, {"active_job": job})
+    with (
+        patch.object(c, "output", return_value=job),
+        patch.object(c, "command"),
+        pytest.raises(c.Held, match="job remains"),
+    ):
+        c.Installation.cleanup_job(obj)
+    obj.save_state.assert_not_called()
+
+
+def test_docker_run_tracks_job_and_cleans_up_on_interrupt(tmp_path):
+    obj = Mock()
+    obj.state = tmp_path / "state.json"
+    c.write_json(obj.state, {"phase": "applying"})
+    obj.uid, obj.gid = 1000, 1000
+    obj.tag = "local:test"
+    obj.downloads = Path("/data/downloads")
+    obj.container_downloads = Path("/downloads")
+    obj.runtime = tmp_path / "runtime"
+    obj.lock = tmp_path / "publication.lock"
+    with patch.object(c.subprocess, "run", side_effect=KeyboardInterrupt) as run, pytest.raises(KeyboardInterrupt):
+        c.Installation.docker_run(obj, "/installer/reconcile.py", ["apply"], writable=True)
+    job = obj.save_state.call_args.kwargs["active_job"]
+    assert job.startswith("rar-stream-installer-")
+    cli = run.call_args.args[0]
+    assert cli[cli.index("--name") + 1] == job
+    assert obj.cleanup_job.call_count == 2

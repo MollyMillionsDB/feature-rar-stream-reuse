@@ -139,3 +139,26 @@ def test_exclusion_rejects_bad_names(tmp_path, names):
     server.mkdir()
     with pytest.raises((p.HoldError, OSError, RuntimeError)):
         r.plan(server, tmp_path / "stage", [], names)
+
+
+def test_verified_identity_check_does_not_reopen_archives(environment):
+    server, stage, sources, source = environment
+    manifest = dict(r.plan(server, stage, sources), verified=True)
+    with patch.object(r, "classify", side_effect=AssertionError("archive reopened")):
+        r.unchanged(manifest, server, stage, sources)
+        (source / "late.txt").write_text("changed")
+        with pytest.raises(p.HoldError, match="identity changed"):
+            r.unchanged(manifest, server, stage, sources)
+
+
+def test_verified_identity_check_rejects_ambiguous_recovery_source(tmp_path):
+    server, stage, games, updates = [tmp_path / name for name in ("server", "stage", "games", "updates")]
+    for path in (server, stage, games, updates):
+        path.mkdir()
+    (server / "recovery").mkdir()
+    (games / "recovery").mkdir()
+    (games / "recovery" / "payload.bin").write_bytes(b"fixture")
+    manifest = dict(r.plan(server, stage, [games, updates]), verified=True)
+    (updates / "recovery").mkdir()
+    with pytest.raises(p.HoldError, match="source identity changed"):
+        r.unchanged(manifest, server, stage, [games, updates])

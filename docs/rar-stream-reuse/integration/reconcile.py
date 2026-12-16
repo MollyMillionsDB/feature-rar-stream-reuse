@@ -45,8 +45,7 @@ def normalize_exclusions(excluded):
     return sorted(names)
 
 
-def plan(server, stage, sources, excluded=()):
-    excluded = normalize_exclusions(excluded)
+def validate_inputs(server, stage, sources, excluded):
     for name in excluded:
         # Keep the whole named legacy directory in place; do not inspect or
         # fingerprint its contents. It is not part of either published view.
@@ -67,6 +66,12 @@ def plan(server, stage, sources, excluded=()):
             or source_root in server.parents
         ):
             raise HoldError("completion root and publication must be disjoint")
+    return roots
+
+
+def plan(server, stage, sources, excluded=()):
+    excluded = normalize_exclusions(excluded)
+    validate_inputs(server, stage, sources, excluded)
     rows = []
     for item in sorted(server.iterdir()):
         if item.name in RESERVED or item.name in excluded:
@@ -109,11 +114,42 @@ def plan(server, stage, sources, excluded=()):
 
 
 def unchanged(value, server, stage, sources):
-    base = dict(value, verified=False)
-    if base != plan(server, stage, sources, value.get("excluded", [])):
+    """Revalidate the exact verified inputs without reopening archive headers.
+
+    Classification is already recorded in the trusted, hash-bound manifest.
+    The same complete tree identity (device, inode, size, mode, mtime) must
+    remain unchanged, including the exclusive recovery-source choice.
+    """
+    check_manifest(dict(value, verified=True), server, sources)
+    excluded = normalize_exclusions(value.get("excluded", []))
+    validate_inputs(server, stage, sources, excluded)
+    names = {row["name"] for row in value["rows"]}
+    actual = {
+        p.name
+        for p in server.iterdir()
+        if p.name not in RESERVED and p.name not in excluded
+    }
+    if names != actual:
         raise HoldError("manifest or input identity changed; review a fresh plan")
-    if any(row["route"] not in ROUTES for row in value["rows"]):
-        raise HoldError("unresolved holds in manifest")
+    for number, row in enumerate(value["rows"], 1):
+        name = row["name"]
+        print(
+            f"[{number}/{len(value['rows'])}] Checking identity: {name}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if snapshot(server / name) != row["old"]:
+            raise HoldError(f"legacy identity changed: {name}; review a fresh plan")
+        if row["kind"] == "recover":
+            matches = [root / name for root in sources if present(root / name)]
+            if matches != [Path(row["source"])]:
+                raise HoldError(
+                    f"recovery source identity changed: {name}; review a fresh plan"
+                )
+            if snapshot(require_dir(matches[0])) != row["source_snapshot"]:
+                raise HoldError(
+                    f"recovery input identity changed: {name}; review a fresh plan"
+                )
 
 
 def verify_plain_payloads(source, names, covered):
@@ -218,7 +254,12 @@ def apply(value, server, stage, sources, serialized):
     check_manifest(value, server, sources)
     roots = layout(server, stage)
     unchanged(value, server, stage, sources)
-    for row in value["rows"]:
+    for number, row in enumerate(value["rows"], 1):
+        print(
+            f"[{number}/{len(value['rows'])}] Publishing: {row['name']}",
+            file=sys.stderr,
+            flush=True,
+        )
         old = server / row["name"]
         new = roots[row["route"]] / row["name"]
         if row["kind"] == "existing":

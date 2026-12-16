@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -369,6 +370,37 @@ class Installation:
             "nested/unexpected publication filesystem",
         )
 
+    def cleanup_job(self):
+        """Stop only a recorded, unique installer one-shot; never race rollback."""
+        job = load(self.state).get("active_job")
+        if not job:
+            return
+        need(
+            re.fullmatch(r"rar-stream-installer-[0-9a-f]{32}", job),
+            "invalid recorded installer container name",
+        )
+
+        def listed():
+            names = output(
+                "docker",
+                "container",
+                "ls",
+                "-a",
+                "--filter",
+                f"name=^/{job}$",
+                "--format",
+                "{{.Names}}",
+            ).splitlines()
+            need(names in ([], [job]), "unexpected installer container lookup")
+            return bool(names)
+
+        if listed():
+            command("docker", "stop", "--timeout", "15", job, check=False)
+            if listed():
+                command("docker", "container", "rm", job, check=False)
+            need(not listed(), f"installer job remains: {job}; stop before rollback")
+        self.save_state(active_job=None)
+
     def docker_run(
         self,
         script,
@@ -389,10 +421,14 @@ class Installation:
             else self.tag
         )
         self.image_check(tag)
+        self.cleanup_job()
+        job = "rar-stream-installer-" + uuid.uuid4().hex
         cli = [
             "docker",
             "run",
             "--rm",
+            "--name",
+            job,
             "--pull",
             "never",
             "--network",
@@ -422,14 +458,22 @@ class Installation:
                 f"type=bind,source={manifest},target=/manifest.json,readonly",
             ]
         cli += list(extra)
-        return subprocess.run(
-            list(map(str, [*cli, "--entrypoint", "python", tag, "-B", script, *args])),
-            text=True,
-            check=check,
-            stdout=subprocess.PIPE,
-            stderr=None if progress else subprocess.PIPE,
-            timeout=timeout,
-        )
+        # Persist the exact job name before launch. Even if the Docker CLI
+        # is interrupted, rollback must not proceed while a writer can run.
+        self.save_state(active_job=job)
+        try:
+            return subprocess.run(
+                list(
+                    map(str, [*cli, "--entrypoint", "python", tag, "-B", script, *args])
+                ),
+                text=True,
+                check=check,
+                stdout=subprocess.PIPE,
+                stderr=None if progress else subprocess.PIPE,
+                timeout=timeout,
+            )
+        finally:
+            self.cleanup_job()
 
     def reconcile(self, action, manifest=None):
         writable = action in ("apply", "rollback", "finalize")
@@ -461,7 +505,7 @@ class Installation:
             writable=writable,
             manifest=manifest,
             timeout=24 * 3600 if action == "verify" else 600,
-            progress=action == "verify",
+            progress=action in ("verify", "check", "apply", "rollback", "finalize"),
             check=action != "plan",
         )
 
@@ -978,7 +1022,7 @@ ExecStartPre=/usr/bin/docker compose -f {self.compose} up -d --force-recreate
             "consumer is still running",
         )
         if self.inspect(self.publisher)["State"]["Running"]:
-            command("docker", "stop", "--time", "30", self.publisher)
+            command("docker", "stop", "--timeout", "30", self.publisher)
         need(
             not self.inspect(self.publisher)["State"]["Running"],
             "publisher still running",
@@ -1068,11 +1112,18 @@ ExecStartPre=/usr/bin/docker compose -f {self.compose} up -d --force-recreate
             phase="applying", migration_started=False, app_may_have_started=False
         )
         try:
+            print("Stopping consumer and completion publisher...", flush=True)
             self.stop_clients()
+            print(
+                "Rechecking verified manifest identities (no archive reads)...",
+                flush=True,
+            )
             print(self.reconcile("check", self.manifest).stdout, end="")
+            print("Backing up local application state...", flush=True)
             self.backup()
             self.create_hook()
             self.create_publication()
+            print("Publishing reviewed groups...", flush=True)
             self.save_state(migration_started=True)
             print(self.reconcile("apply", self.manifest).stdout, end="")
             # All data moves are now verified before changing live configuration.
@@ -1111,9 +1162,9 @@ ExecStartPre=/usr/bin/docker compose -f {self.compose} up -d --force-recreate
             print(
                 "CUTOVER APPLIED. Validate the existing single library; accept only after functional tests."
             )
-        except Exception as error:
+        except (Exception, KeyboardInterrupt) as error:
             print(
-                f"CUTOVER FAILED: {error}; attempting guarded rollback",
+                f"CUTOVER FAILED: {type(error).__name__}: {error}; attempting guarded rollback",
                 file=sys.stderr,
                 flush=True,
             )
@@ -1125,9 +1176,49 @@ ExecStartPre=/usr/bin/docker compose -f {self.compose} up -d --force-recreate
                 ) from error
             raise
 
+    def retry(self):
+        """Reuse verified evidence only following a pre-mutation rollback."""
+        self.state_is("rolled-back")
+        state = load(self.state)
+        need(
+            not any(
+                state.get(key)
+                for key in (
+                    "migration_started",
+                    "backed_up",
+                    "app_may_have_started",
+                    "tag_created",
+                )
+            )
+            and not (self.d / "backup").exists(),
+            "cannot reuse verification after production changes; inspect rollback state",
+        )
+        self.cleanup_job()
+        need(
+            not output(
+                "docker",
+                "ps",
+                "--filter",
+                f"ancestor={self.image}",
+                "--format",
+                "{{.Names}}",
+            ),
+            "an older reader-image job is still running; inspect before retrying",
+        )
+        self.preflight()
+        need(
+            sha(self.compose) == state["compose_hash"]
+            and sha(self.hook) == state["hook_hash"]
+            and sha(self.manifest) == state["manifest_hash"],
+            "configuration/verified manifest changed",
+        )
+        self.save_state(phase="verified")
+        self.apply()
+
     def rollback(self):
         self.state_is("applying", "applied")
         state = load(self.state)
+        self.cleanup_job()
         self.stop_clients()
         if self.unit_file.exists():
             command("systemctl", "stop", self.reader_unit)
@@ -1186,6 +1277,7 @@ def main():
             "prepare",
             "verify",
             "apply",
+            "retry",
             "rollback",
             "accept",
             "reader-start",
@@ -1210,13 +1302,19 @@ def main():
             inst = Installation(load(args.deployment / "config.json"))
             need(inst.d == args.deployment, "deployment directory mismatch")
         action = getattr(inst, args.action.replace("-", "_"))
-        if args.action in ("verify", "apply", "rollback", "accept"):
+        if args.action in ("verify", "apply", "retry", "rollback", "accept"):
             with (inst.d / "installer.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 action()
         else:
             action()
         return 0
+    except KeyboardInterrupt:
+        print(
+            "Installer interrupted; inspect the saved phase before proceeding.",
+            file=sys.stderr,
+        )
+        return 130
     except subprocess.CalledProcessError as err:
         # Docker/Compose stderr may include private configuration; do not dump
         # resolved config to the terminal. Archive test names remain local.
