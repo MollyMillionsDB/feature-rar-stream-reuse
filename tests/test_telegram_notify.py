@@ -35,6 +35,25 @@ class NotifyTests(unittest.TestCase):
             with self.assertRaises(n.NotifyError):
                 n.find_chat(TOKEN, "code")
 
+    def test_delayed_update_and_explicit_subscription(self):
+        with patch.object(n, "request", side_effect=[[], [update(9, "code")]]) as request:
+            self.assertEqual(n.find_chat(TOKEN, "code"), 9)
+            self.assertEqual(request.call_args.args[2]["allowed_updates"], ["message"])
+            self.assertEqual(request.call_args.args[2]["timeout"], 3)
+
+    def test_pair_subscribes_before_displaying_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            order = []
+            with patch.object(n.sys.stdin, "isatty", return_value=True), \
+                 patch.object(n, "request", side_effect=lambda *a: order.append("subscribe") or []), \
+                 patch("builtins.input", side_effect=lambda *a: order.append("input")), \
+                 patch.object(n, "find_chat", return_value=1234), \
+                 patch.object(n, "send", return_value=True):
+                n.pair(root, TOKEN, "test")
+            self.assertEqual(order, ["subscribe", "input"])
+            self.assertEqual(n.load_chat(root), 1234)
+
     def test_private_token_and_recipient(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
