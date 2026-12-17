@@ -98,7 +98,7 @@ def collect(config):
                 issues[name] = "container not running"
             elif c["policy"] != policy:
                 issues[name] = "container restart policy differs from expected"
-            elif health and state.get("Health", {}).get("Status") != "healthy":
+            elif health and (state.get("Health") or {}).get("Status") != "healthy":
                 issues[name] = "container health check not healthy"
             if state["Running"]:
                 try:
@@ -265,15 +265,37 @@ def dispatch(config, severity, text):
         return False
 
 
+def test_notifications(config):
+    """Explicit synthetic failure/recovery using real configured transport, never live state."""
+    with tempfile.TemporaryDirectory(prefix="filesystem-health-test-") as directory:
+        path = Path(directory) / "status.json"
+        now = time.time()
+        test = {"SYNTHETIC TEST": "simulated stale filesystem bind; no production fault"}
+        threshold = config["failure_threshold"]
+        send = lambda level, text: dispatch(config, level, text)
+        for i in range(threshold):
+            state = run_once(config, path, test, {}, now + i, "synthetic", send)
+        if state.get("announced") != test:
+            raise CheckError("synthetic warning not accepted; production state unchanged")
+        time.sleep(2)  # Space the two messages to respect the per-chat send limit.
+        state = run_once(config, path, {}, {}, now + threshold, "synthetic", send)
+        if state.get("announced") != {} or state.get("delivery_status") != "accepted":
+            raise CheckError("synthetic recovery not accepted; production state unchanged")
+    print("SYNTHETIC NOTIFICATION PASS: warning and recovery accepted; no production changes.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
-    parser.add_argument("action", choices=["check", "run", "status"])
+    parser.add_argument("action", choices=["check", "run", "status", "test-notifications"])
     args = parser.parse_args()
     try:
         config = config_load(args.config)
         path = args.state_dir / "status.json"
+        if args.action == "test-notifications":
+            test_notifications(config)
+            return 0
         if args.action == "status":
             print(path.read_text(), end="")
             return 0
