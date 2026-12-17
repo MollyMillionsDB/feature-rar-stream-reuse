@@ -120,10 +120,10 @@ def matching_chat(updates, challenge):
 
 
 def find_chat(token, challenge):
-    # No listener or webhook: one short-lived enrollment, at most four batches.
+    # No listener or webhook: one short-lived enrollment, at most four short polls.
     offset = None
     for _ in range(4):
-        args = {"limit": 100, "timeout": 0}
+        args = {"limit": 100, "timeout": 3, "allowed_updates": ["message"]}
         if offset is not None:
             args["offset"] = offset
         updates = request(token, "getUpdates", args)
@@ -132,8 +132,8 @@ def find_chat(token, challenge):
         cid = matching_chat(updates, challenge)
         if cid is not None:
             return cid
-        if len(updates) < 100:
-            break
+        if not updates:
+            continue
         ids = [u.get("update_id") for u in updates if isinstance(u, dict)]
         if not ids or any(type(i) is not int for i in ids):
             raise NotifyError("invalid Telegram update identifiers")
@@ -166,6 +166,9 @@ def pair(directory, token, source):
         raise NotifyError("recipient already configured; refusing to overwrite")
     if not sys.stdin.isatty():
         raise NotifyError("pairing requires an interactive terminal")
+    # Subscribe before generating the challenge: Telegram retains allowed_updates
+    # from prior calls; changing it does not retroactively restore omitted events.
+    request(token, "getUpdates", {"limit": 1, "timeout": 0, "allowed_updates": ["message"]})
     challenge = "PAIR-" + secrets.token_hex(8).upper()
     print("Send this exact code as a message in your private bot chat:", flush=True)
     print(challenge, flush=True)
