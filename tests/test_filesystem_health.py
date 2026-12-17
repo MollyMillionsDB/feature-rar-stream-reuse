@@ -117,6 +117,13 @@ class MonitorTests(unittest.TestCase):
             self.assertFalse(m.dispatch(CONFIG, "warning", "test"))
             self.assertEqual(run.call_args.args[0], ["notify", "--level", "warning", "test"])
 
+    def test_live_transport_simulation_calls_two_events(self):
+        with patch.object(m, "dispatch", return_value=True) as send, patch.object(m.time, "sleep"):
+            m.test_notifications(CONFIG)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual([x.args[1] for x in send.call_args_list], ["warning", "recovery"])
+            self.assertTrue(all("SYNTHETIC TEST" in x.args[2] for x in send.call_args_list))
+
     def test_config(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "cfg.json"
